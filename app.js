@@ -351,6 +351,7 @@ function simulate(action) {
   }else if(action==="DRIVE")mock.neutral=false;
   else if(action==="NEUTRAL")mock.neutral=true;
   mock.phase=mock.state===8?"ready":mock.state===6?"grabbing":"";
+  mock.auto=mock.state===7;
   mock.busy=mock.mine;
   status=mock;
   if(waitingStop)waitingStop=false;
