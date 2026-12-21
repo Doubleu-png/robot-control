@@ -23,7 +23,8 @@ h1{font-size:clamp(22px,6.5vw,30px);margin:6px 0 14px;letter-spacing:.03em}
 button,input{width:100%;font:inherit;color:inherit;border:1px solid #d8e5dc;background:#fff;border-radius:16px}
 button{display:flex;justify-content:center;align-items:center;gap:8px;min-height:54px;font-size:17px;font-weight:680;cursor:pointer;box-shadow:0 3px 0 #14393212,0 6px 14px #13362a04;touch-action:manipulation;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 button svg{pointer-events:none}
-button:active:not(:disabled),button.held{transform:translateY(2px);box-shadow:none;filter:brightness(.93)}
+button:active:not(:disabled),button.held{box-shadow:none;filter:brightness(.93)}
+button:not([data-dir]):active:not(:disabled){transform:translateY(2px)}
 button:disabled{opacity:.48;cursor:default}
 button:focus-visible,input:focus-visible,a:focus-visible{outline:3px solid #559ce3;outline-offset:2px}
 .primary,.danger{color:white;background:#12765a;border-color:transparent}

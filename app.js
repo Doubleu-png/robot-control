@@ -2,8 +2,14 @@
 const $ = id => document.getElementById(id);
 const all = selector => [...document.querySelectorAll(selector)];
 const demo = new URLSearchParams(location.search).get("demo") === "1";
-// Keep the page during brief gaps, but never carry a press across one.
-const INPUT_MS = 220, MANUAL_TIMEOUT_MS = 10000;
+// A stale ticket cannot begin a movement. Only a negotiated press can persist.
+const INPUT_MS = 220, HOLD_MS = 500, MANUAL_TIMEOUT_MS = 10000;
+const traceEnabled = new URLSearchParams(location.search).get("trace")==="1";
+let pressNumber = 0, rearm = false;
+function trace(event, fields={}) {
+  if (traceEnabled) console.info("manual", Math.round(performance.now()), event,
+    {press:held?.press,version:status?.version,phase:status?.phase,...fields});
+}
 const names = ["待机","目标对准","接近目标","到达目标","重新定位","故障锁定","抓取中","搜索目标","手动遥控"];
 let saved, socket, retry, last = 0, status, ticket, seq = 0, active = false;
 let held, pending, message = "", messageUntil = 0, scanning, reconnect = true;
@@ -57,7 +63,7 @@ function paint() {
   let n = s.state, idle = n===0, fault = n===5, grab = n===6;
   let ready = (s.flags & 1) && (s.flags & 16);
   const paused = active && (stale || (s.mine && ["pausing","paused"].includes(s.phase)));
-  let manual = !paused && s.mine && s.phase==="ready" && n===8;
+  let manual = !paused && s.mine && s.phase==="ready" && n===8 && (demo || s.holdEnabled);
   let moving = s.auto || [1,2,3,4,7].includes(n);
   let probe = s.mode === "probe";
   let can = !probe && n!==null && !s.busy && !fault && !grab && !s.pending && !waitingStop && (s.flags & 16);
@@ -75,6 +81,7 @@ function paint() {
     const dir = {forward:"前进",back:"后退",left:"左转",right:"右转"};
     title = held ? dir[held.dir] : "手动遥控";
     hint = ready && !held && s.neutral ? "底盘已停稳，可以抓取垃圾。" : "松开方向键，等底盘停稳后可抓取。";
+    if (rearm && !held) hint = "遥控已恢复，请松开方向键后重新按下。";
   }
   if (s.busy && !s.mine) hint = "其他页面正在遥控，你仍可按停止。";
   if (grab) hint = (s.flags & 2) && !s.mine ? "本次抓取完成后待机。按停止将锁定故障。" : "正在抓取，按停止将中断抓取并锁定故障。";
@@ -83,7 +90,8 @@ function paint() {
   if (s.problem && !grab) hint = s.problem;
   if (paused && !grab) {
     title = "遥控暂停";
-    hint = stale ? "车况更新延迟，请松开方向键，等待连接恢复。" : "正在确认停车，恢复后请重新按方向键。";
+    hint = stale ? "车况更新延迟，请松开方向键，等待连接恢复。" :
+      "请松开方向键，等底盘就绪后重新按下。";
   }
   if (stale) connection("等待车况");
   if (!s.auto && !grab && moving && !s.mine) hint="导航未接管，请先按停止并确认底盘状态。";
@@ -101,22 +109,29 @@ function paint() {
   all("[data-dir]").forEach(b=>b.disabled=!manual || waitingStop || !!pending || queuedPick);
   $("pick").disabled = !manual || !ready || !s.neutral || !!held || !!pending || queuedPick || waitingStop;
 }
-function clearHeld() {
-  if (held) held.button.classList.remove("held");
+function clearHeld(reason) {
+  if (held) {
+    trace("clear",{reason});
+    held.button.classList.remove("held");
+  }
   held = null;
 }
-function clearInput() {
-  clearHeld();
+function clearInput(reason) {
+  clearHeld(reason);
   queuedPick = false;
 }
-function pauseInput() {
-  clearInput();
+function pauseInput(reason="status-gap") {
+  const press = held?.press;
+  if (held) rearm=true;
+  clearInput(reason);
   ticket = null;
   stale = true;
+  if (press) send("NEUTRAL",undefined,press);
   paint();
 }
 function home() {
-  clearInput();
+  clearInput("home");
+  rearm=false;
   active = stale = false;
   pending = null;
   if (location.hash==="#/manual") history.replaceState(null,"","#/home");
@@ -132,13 +147,14 @@ function stop() {
   send("STOP");
   paint();
 }
-function release() {
+function release(reason="release") {
   if (!held) return;
-  clearHeld();
-  send("NEUTRAL");
+  const press = held.press;
+  clearHeld(reason);
+  send("NEUTRAL",undefined,press);
   paint();
 }
-function send(action, direction) {
+function send(action, direction, press) {
   const id = ++seq;
   if (action==="PICKUP" || action==="MANUAL") pending = {id,action};
   if (demo) return simulate(action,direction);
@@ -151,17 +167,40 @@ function send(action, direction) {
   if (socket.bufferedAmount>2048 && !urgent) {
     if (!active || action==="MANUAL") return offline();
     if (pending?.id===id) pending=null;
-    return pauseInput();
+    // Do not queue drive packets behind a stalled connection. A fresh
+    // snapshot can still continue the press before the board deadline.
+    if (action==="DRIVE") { trace("backpressure"); ticket=null; return; }
+    return pauseInput("backpressure");
   }
-  socket.send(JSON.stringify({action,seq:id,direction,ticket:urgent?null:ticket}));
+  const packet={action,seq:id,direction,ticket:urgent?null:ticket,press};
+  if(action==="MANUAL") packet.holdMs=HOLD_MS;
+  if(action==="DRIVE"){
+    packet.press=held.press;
+    packet.pressAge=Math.floor(performance.now()-held.since);
+    if(!held.sent && packet.pressAge>=INPUT_MS) return pauseInput("late-start");
+    held.sent=true;
+  }
+  if (action!=="HEARTBEAT") trace("send",{action,seq:id,press:packet.press});
+  socket.send(JSON.stringify(packet));
   if (!urgent) ticket=null;
+}
+function gapLimit() {
+  return held?.sent && status?.holdEnabled ? HOLD_MS : INPUT_MS;
 }
 function state(s) {
   const now = performance.now();
   // Timers may be late on a busy phone. Check the gap before accepting data.
   if (active && last && now-last>=MANUAL_TIMEOUT_MS) return offline("遥控已超时，请重新连接并核对车况。");
-  if (s.phase!=="ready" || !s.mine || s.version!==status?.version ||
-      (last && now-last>=INPUT_MS)) clearInput();
+  const gap=last ? now-last : 0;
+  if(gap>=INPUT_MS) queuedPick=false;
+  if (s.phase!=="ready" || !s.mine || !s.holdEnabled || s.version!==status?.version ||
+      gap>=gapLimit()) {
+    if(held) rearm=true;
+    clearInput(s.pauseReason || (gap>=gapLimit()?"status-gap":"state-change"));
+  }
+  if (traceEnabled && (held || gap>=INPUT_MS || s.phase!==status?.phase))
+    trace("state",{count:s.count,gap:Math.round(gap),drivePress:s.drivePress,
+                   next:s.phase,reason:s.pauseReason});
   stale = false;
   last = now;
   status = s;
@@ -184,6 +223,10 @@ function clickedStop(){
 }
 function enter() {
   if (active) return;
+  if (!demo && status?.holdMs!==HOLD_MS) {
+    note("请先更新香橙派控制服务，再进入手动遥控。");
+    return paint();
+  }
   active=true;
   manualSince=performance.now();
   history.pushState(null,"","#/manual");
@@ -207,11 +250,14 @@ all("[data-dir]").forEach(b=>{
   b.oncontextmenu=e=>e.preventDefault();
   b.onpointerdown=e=>{
     e.preventDefault();
-    if (!e.isPrimary || e.button!==0 || held) return release();
+    if (!e.isPrimary || e.button!==0 || held) return release("multitouch");
     if (b.disabled || !active) return;
     if (!demo && performance.now()-last>=INPUT_MS) return pauseInput();
     b.setPointerCapture(e.pointerId);
-    held={id:e.pointerId,button:b,dir:b.dataset.dir};
+    rearm=false;
+    held={id:e.pointerId,button:b,dir:b.dataset.dir,press:++pressNumber,
+          since:performance.now(),sent:false};
+    trace("down",{dir:held.dir});
     b.classList.add("held");
     if (demo || ticket) send("DRIVE",held.dir);
     paint();
@@ -219,14 +265,14 @@ all("[data-dir]").forEach(b=>{
   b.onpointermove=e=>{
     if (!held || held.id!==e.pointerId) return;
     const r=b.getBoundingClientRect();
-    if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)release();
+    if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)release("outside");
   };
   b.onpointerup=b.onpointercancel=b.onlostpointercapture=e=>{
-    if (held && e.pointerId===held.id) release();
+    if (held && e.pointerId===held.id) release(e.type);
   };
 });
-window.addEventListener("pointerdown",e=>{ if(held && held.id!==e.pointerId) release(); },true);
-window.addEventListener("blur",release);
+window.addEventListener("pointerdown",e=>{ if(held && held.id!==e.pointerId) release("multitouch"); },true);
+window.addEventListener("blur",()=>release("blur"));
 window.addEventListener("popstate",leave);
 function suspend() {
   if(active) leave();
@@ -273,6 +319,11 @@ function connect() {
         clearTimeout(timeout);
         state(data);
       } else if (data.type==="result") {
+        if(data.error) trace("rejected",{seq:data.seq,error:data.error});
+        if(held && data.endedPress===held.press) {
+          rearm=true;
+          release("press-expired");
+        }
         if (data.seq===stopId) stopAck=true;
         if (pending && data.seq===pending.id) {
           if(data.error && pending.action==="MANUAL")home();
@@ -289,7 +340,8 @@ setInterval(()=>{
   if (demo || !socket || !last) return;
   const gap = performance.now()-last;
   if (gap >= (active ? MANUAL_TIMEOUT_MS : 900)) offline("状态已过期，无法确认停车。请在现场检查。");
-  else if (active && !stale && gap>=INPUT_MS) pauseInput();
+  else if (active && !stale && gap>=gapLimit()) pauseInput();
+  else if (active && held && gap>=INPUT_MS) connection("等待车况");
 },50);
 $("retry").onclick=()=>{reconnect=true;connect();};
 $("forget").onclick=async()=>{
