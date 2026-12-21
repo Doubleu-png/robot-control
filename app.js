@@ -4,6 +4,10 @@ const all = selector => [...document.querySelectorAll(selector)];
 const demo = new URLSearchParams(location.search).get("demo") === "1";
 // A stale ticket cannot begin a movement. Only a negotiated press can persist.
 const INPUT_MS = 220, HOLD_MS = 500, MANUAL_TIMEOUT_MS = 10000;
+const DRIVE_PROTOCOL = "split-1";
+const supportsDrive = s => s?.holdMs===HOLD_MS && s.driveProtocol===DRIVE_PROTOCOL;
+const driveReady = s => s.mine && s.phase==="ready" && s.state===8 &&
+  (demo || (s.holdEnabled && supportsDrive(s)));
 const traceEnabled = new URLSearchParams(location.search).get("trace")==="1";
 let pressNumber = 0, rearm = false;
 function trace(event, fields={}) {
@@ -12,7 +16,7 @@ function trace(event, fields={}) {
 }
 const names = ["待机","目标对准","接近目标","到达目标","重新定位","故障锁定","抓取中","搜索目标","手动遥控"];
 let saved, socket, retry, last = 0, status, ticket, seq = 0, active = false;
-let held, pending, message = "", messageUntil = 0, scanning, reconnect = true;
+let held, driveTicket, pending, message = "", messageUntil = 0, scanning, reconnect = true;
 let waitingStop = false, manualSince = 0, stale = false;
 const note = (text, ms=2500) => { message = text; messageUntil = Date.now()+ms; };
 const encode = buf => btoa(String.fromCharCode(...new Uint8Array(buf)));
@@ -63,7 +67,7 @@ function paint() {
   let n = s.state, idle = n===0, fault = n===5, grab = n===6;
   let ready = (s.flags & 1) && (s.flags & 16);
   const paused = active && (stale || (s.mine && ["pausing","paused"].includes(s.phase)));
-  let manual = !paused && s.mine && s.phase==="ready" && n===8 && (demo || s.holdEnabled);
+  let manual = !paused && driveReady(s);
   let moving = s.auto || [1,2,3,4,7].includes(n);
   let probe = s.mode === "probe";
   let can = !probe && n!==null && !s.busy && !fault && !grab && !s.pending && !waitingStop && (s.flags & 16);
@@ -118,6 +122,7 @@ function clearHeld(reason) {
 }
 function clearInput(reason) {
   clearHeld(reason);
+  driveTicket = null;
   queuedPick = false;
 }
 function pauseInput(reason="status-gap") {
@@ -160,7 +165,8 @@ function send(action, direction, press) {
   if (demo) return simulate(action,direction);
   if (!socket || socket.readyState!==WebSocket.OPEN) return offline();
   const urgent = ["STOP","NEUTRAL","RELEASE"].includes(action);
-  if (!urgent && !ticket) {
+  const token = action==="DRIVE" ? driveTicket : ticket;
+  if (!urgent && !token) {
     if(action==="MANUAL") {home(); note("请等待新状态后重试");}
     return;
   }
@@ -169,11 +175,14 @@ function send(action, direction, press) {
     if (pending?.id===id) pending=null;
     // Do not queue drive packets behind a stalled connection. A fresh
     // snapshot can still continue the press before the board deadline.
-    if (action==="DRIVE") { trace("backpressure"); ticket=null; return; }
+    if (action==="DRIVE") { trace("backpressure"); driveTicket=ticket=null; return; }
     return pauseInput("backpressure");
   }
-  const packet={action,seq:id,direction,ticket:urgent?null:ticket,press};
-  if(action==="MANUAL") packet.holdMs=HOLD_MS;
+  const packet={action,seq:id,direction,ticket:urgent?null:token,press};
+  if(action==="MANUAL") {
+    packet.holdMs=HOLD_MS;
+    packet.driveProtocol=DRIVE_PROTOCOL;
+  }
   if(action==="DRIVE"){
     packet.press=held.press;
     packet.pressAge=Math.floor(performance.now()-held.since);
@@ -182,6 +191,9 @@ function send(action, direction, press) {
   }
   if (action!=="HEARTBEAT") trace("send",{action,seq:id,press:packet.press});
   socket.send(JSON.stringify(packet));
+  // Only an idle heartbeat may leave this snapshot's DRIVE available.
+  // After a DRIVE, wait for a new status before permitting pickup.
+  if (action!=="HEARTBEAT") driveTicket=null;
   if (!urgent) ticket=null;
 }
 function gapLimit() {
@@ -193,7 +205,7 @@ function state(s) {
   if (active && last && now-last>=MANUAL_TIMEOUT_MS) return offline("遥控已超时，请重新连接并核对车况。");
   const gap=last ? now-last : 0;
   if(gap>=INPUT_MS) queuedPick=false;
-  if (s.phase!=="ready" || !s.mine || !s.holdEnabled || s.version!==status?.version ||
+  if (!driveReady(s) || s.version!==status?.version ||
       gap>=gapLimit()) {
     if(held) rearm=true;
     clearInput(s.pauseReason || (gap>=gapLimit()?"status-gap":"state-change"));
@@ -205,6 +217,7 @@ function state(s) {
   last = now;
   status = s;
   ticket = s.ticket;
+  driveTicket = active && driveReady(s) ? s.driveTicket : null;
   if (s.mine) manualSince = 0;
   if (active && !s.mine && (!manualSince || now-manualSince>=MANUAL_TIMEOUT_MS)) home();
   if (waitingStop && !s.pending && (s.state===0 || s.state===5) && stopAck) waitingStop=false;
@@ -212,7 +225,7 @@ function state(s) {
     if (queuedPick && s.phase==="ready") {
       queuedPick=false;
       send("PICKUP");
-    } else if (held && s.phase==="ready") send("DRIVE",held.dir);
+    } else if (held && driveReady(s)) send("DRIVE",held.dir);
     else send("HEARTBEAT");
   }
   paint();
@@ -223,7 +236,7 @@ function clickedStop(){
 }
 function enter() {
   if (active) return;
-  if (!demo && status?.holdMs!==HOLD_MS) {
+  if (!demo && !supportsDrive(status)) {
     note("请先更新香橙派控制服务，再进入手动遥控。");
     return paint();
   }
@@ -259,7 +272,7 @@ all("[data-dir]").forEach(b=>{
           since:performance.now(),sent:false};
     trace("down",{dir:held.dir});
     b.classList.add("held");
-    if (demo || ticket) send("DRIVE",held.dir);
+    if (demo || driveTicket) send("DRIVE",held.dir);
     paint();
   };
   b.onpointermove=e=>{
